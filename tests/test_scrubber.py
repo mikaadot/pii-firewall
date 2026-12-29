@@ -1,0 +1,96 @@
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.scrubber import PrivacyFirewall
+
+FAKE_IBAN = "IT60X0542811101000000123456"
+FAKE_IBAN_SPACED = "IT60 X054 2811 1010 0000 0123 456"
+FAKE_CF = "RSSMRA80A01H501U"
+FAKE_PIVA = "01234567890"
+FAKE_EMAIL = "mario.rossi@example.com"
+FAKE_PHONE = "+39 333 123 4567"
+FAKE_API_KEY = "sk-test1234567890abcdef"
+FAKE_PLATE = "AB123CD"
+
+
+def test_masks_all_patterns():
+    fw = PrivacyFirewall()
+    text = (
+        f"IBAN {FAKE_IBAN}, CF {FAKE_CF}, PIVA {FAKE_PIVA}, "
+        f"email {FAKE_EMAIL}, tel {FAKE_PHONE}, key {FAKE_API_KEY}, targa {FAKE_PLATE}"
+    )
+    _, clean, count = fw.scrub(text, session_id="s1")
+    for value in [FAKE_IBAN, FAKE_CF, FAKE_PIVA, FAKE_EMAIL, FAKE_PHONE, FAKE_API_KEY, FAKE_PLATE]:
+        assert value not in clean
+    assert count >= 7
+    assert "[IBAN_1]" in clean
+    assert "[EMAIL_1]" in clean
+
+
+def test_determinism_same_value_three_times():
+    fw = PrivacyFirewall()
+    _, clean, count = fw.scrub(f"{FAKE_IBAN} {FAKE_IBAN} {FAKE_IBAN}", session_id="s2")
+    assert clean == "[IBAN_1] [IBAN_1] [IBAN_1]"
+    assert count == 3
+
+
+def test_restore_identical_to_original():
+    fw = PrivacyFirewall()
+    original = f"Scrivi a {FAKE_EMAIL} o chiama {FAKE_PHONE}. Progetto Segreto."
+    session_id, clean, _ = fw.scrub(original, custom_words=["progetto segreto"], session_id="s3")
+    assert "Progetto Segreto" not in clean
+    assert fw.restore(clean, session_id) == original
+
+
+def test_session_isolation():
+    fw = PrivacyFirewall()
+    _, clean_a, _ = fw.scrub(FAKE_EMAIL, session_id="a")
+    _, clean_b, _ = fw.scrub("luigi.verdi@example.com", session_id="b")
+    assert clean_a == "[EMAIL_1]"
+    assert clean_b == "[EMAIL_1]"
+    assert fw.restore(clean_a, "a") == FAKE_EMAIL
+    assert fw.restore(clean_b, "b") == "luigi.verdi@example.com"
+    assert fw.restore(clean_a, "unknown") == "[EMAIL_1]"
+
+
+def test_iban_with_spaces():
+    fw = PrivacyFirewall()
+    _, clean, count = fw.scrub(f"Bonifico su {FAKE_IBAN_SPACED} grazie", session_id="s5")
+    assert FAKE_IBAN_SPACED not in clean
+    assert "[IBAN_1]" in clean
+    assert count == 1
+
+
+def test_delete_session_via_api():
+    client = TestClient(app)
+    scrub = client.post(
+        "/scrub",
+        json={"text": f"Email {FAKE_EMAIL}", "session_id": "delete-me"},
+    )
+    assert scrub.status_code == 200
+    clean = scrub.json()["clean_text"]
+    assert FAKE_EMAIL not in clean
+
+    deleted = client.delete("/session/delete-me")
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True}
+
+    restored = client.post(
+        "/restore",
+        json={"text": clean, "session_id": "delete-me"},
+    )
+    assert restored.status_code == 200
+    assert restored.json()["restored_text"] == clean
+
+
+def test_health_and_custom_words_case_insensitive():
+    client = TestClient(app)
+    assert client.get("/health").json() == {"status": "ok"}
+    fw = PrivacyFirewall()
+    _, clean, count = fw.scrub(
+        "Cliente Alfa e cliente alfa",
+        custom_words=["cliente alfa"],
+        session_id="custom",
+    )
+    assert clean == "[CUSTOM_1] e [CUSTOM_1]"
+    assert count == 2
