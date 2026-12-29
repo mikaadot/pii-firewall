@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 import uuid
 from collections import defaultdict
 
@@ -16,7 +17,9 @@ from .patterns import PATTERNS
 class PrivacyFirewall:
     """Replace sensitive values with deterministic session placeholders."""
 
-    def __init__(self) -> None:
+    def __init__(self, session_ttl_seconds: int = 900) -> None:
+        self.session_ttl_seconds = session_ttl_seconds
+        self._expires: dict[str, float] = {}
         self._lock = threading.Lock()
         # session_id -> placeholder -> original value
         self._vault: dict[str, dict[str, str]] = {}
@@ -45,6 +48,8 @@ class PrivacyFirewall:
     ) -> tuple[str, str, int]:
         """Return (session_id, clean_text, redacted_count)."""
         session_id = session_id or uuid.uuid4().hex
+        self._purge_expired()
+        self._expires[session_id] = time.monotonic() + self.session_ttl_seconds
         clean = text
         count = 0
         with self._lock:
@@ -73,6 +78,7 @@ class PrivacyFirewall:
 
     def restore(self, text: str, session_id: str) -> str:
         """Restore placeholders for one session. Unknown placeholders stay."""
+        self._purge_expired()
         with self._lock:
             vault = dict(self._vault.get(session_id, {}))
         restored = text
@@ -88,4 +94,11 @@ class PrivacyFirewall:
             self._vault.pop(session_id, None)
             self._seen.pop(session_id, None)
             self._counters.pop(session_id, None)
+            self._expires.pop(session_id, None)
             return existed
+
+    def _purge_expired(self) -> None:
+        now = time.monotonic()
+        expired = [sid for sid, exp in self._expires.items() if exp <= now]
+        for sid in expired:
+            self.clear_session(sid)
