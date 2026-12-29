@@ -22,6 +22,7 @@ textarea{min-height:150px;resize:vertical}.output{white-space:pre-wrap;word-brea
 <main>
 <h1>pii-firewall</h1>
 <p>Maschera dati sensibili localmente prima di inviarli a un’AI. Vault solo in RAM.</p>
+<p class="badge">Tutto gira in locale su 127.0.0.1 • RAM auto-pulita</p>
 <div class="tabs">
 <button id="tab-scrub" class="active" onclick="showTab('scrub')">Scrub (Andata)</button>
 <button id="tab-restore" onclick="showTab('restore')">Restore (Ritorno)</button>
@@ -32,7 +33,9 @@ textarea{min-height:150px;resize:vertical}.output{white-space:pre-wrap;word-brea
 <textarea id="original" placeholder="Incolla qui il testo con dati sensibili..."></textarea>
 <label for="custom">Parole custom, separate da virgola</label>
 <input id="custom" placeholder="Cliente Alfa, Progetto Segreto">
-<div class="row"><button class="primary" onclick="scrub()">Maschera dati</button><span id="badge" class="badge hidden"></span></div>
+<label class="small"><input id="use-ner" type="checkbox" style="width:auto"> Rileva anche nomi/luoghi in automatico (richiede spaCy)</label>
+<div class="row"><button class="primary" onclick="scrub()">Maschera dati</button><button onclick="clearAll()">Svuota tutto</button><span id="badge" class="badge hidden"></span></div>
+<p id="summary" class="small"></p>
 <label>Testo pulito</label>
 <div id="clean" class="output"></div>
 <div class="row"><button onclick="copyText('clean')">Copia</button></div>
@@ -63,7 +66,7 @@ function showTab(name){
 }
 async function scrub(){
   const custom=document.getElementById('custom').value.split(',').map(s=>s.trim()).filter(Boolean);
-  const res=await fetch('/scrub',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:document.getElementById('original').value,custom_words:custom})});
+  const res=await fetch('/scrub',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:document.getElementById('original').value,custom_words:custom,use_ner:document.getElementById('use-ner').checked})});
   const data=await res.json();
   activeSession=data.session_id||'';
   document.getElementById('session').value=activeSession;
@@ -71,6 +74,16 @@ async function scrub(){
   const badge=document.getElementById('badge');
   badge.textContent=(data.redacted_count||0)+' dati nascosti · sessione '+activeSession;
   badge.classList.remove('hidden');
+  const labels={IBAN:'IBAN',CODICE_FISCALE:'CF',PARTITA_IVA:'P.IVA',EMAIL:'Email',PHONE:'Telefono',API_KEY:'API key',PLATE:'Targa',ADDRESS:'Indirizzo',DATE_OF_BIRTH:'Data di nascita',CREDIT_CARD:'Carta',IPV4:'IPv4',CUSTOM:'Custom',PERSON:'Nome',LOCATION:'Luogo',ORGANIZATION:'Organizzazione'};
+  const parts=Object.entries(data.redacted_by_category||{}).map(([k,v])=>v+' '+(labels[k]||k));
+  document.getElementById('summary').textContent=parts.length?parts.join(', '):'Nessun dato rilevato.';
+}
+function clearAll(){
+  for(const id of ['original','custom','session','ai']){document.getElementById(id).value='';}
+  for(const id of ['clean','restored','summary','status']){document.getElementById(id).textContent='';}
+  document.getElementById('use-ner').checked=false;
+  document.getElementById('badge').classList.add('hidden');
+  activeSession='';
 }
 async function restore(){
   const session=document.getElementById('session').value.trim();
