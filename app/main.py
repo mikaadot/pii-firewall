@@ -14,10 +14,13 @@ from __future__ import annotations
 import os
 import secrets
 import time
+import uuid
+from pathlib import Path
 from collections import defaultdict, deque
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+import httpx
 from pydantic import BaseModel, Field
 
 from .scrubber import PrivacyFirewall
@@ -77,6 +80,11 @@ async def security_middleware(request: Request, call_next):
     return response
 
 
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(Path(__file__).parent / "static" / "index.html")
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -106,3 +114,56 @@ def restore(payload: RestoreRequest) -> RestoreResponse:
 @app.delete("/session/{session_id}", dependencies=[Depends(require_api_key)])
 def delete_session(session_id: str) -> dict[str, bool]:
     return {"deleted": firewall.clear_session(session_id)}
+
+
+@app.post("/v1/chat/completions", dependencies=[Depends(require_api_key)])
+async def chat_completions(request: Request):
+    """OpenAI-compatible transparent proxy with local PII scrub/restore.
+
+    Authorization is forwarded to the upstream and never logged. Prompt
+    content is scrubbed before forwarding and restored only in the response.
+    """
+    payload = await request.json()
+    persistent_session = request.headers.get("x-session-id")
+    session_id = persistent_session or uuid.uuid4().hex
+    messages = payload.get("messages", [])
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get("role") in {"user", "system"} and isinstance(message.get("content"), str):
+                _, clean, _ = firewall.scrub(message["content"], session_id=session_id)
+                message["content"] = clean
+
+    upstream = os.getenv("UPSTREAM_BASE_URL", "https://api.openai.com").rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    authorization = request.headers.get("authorization")
+    if authorization:
+        headers["Authorization"] = authorization
+
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            upstream_response = await client.post(
+                f"{upstream}/v1/chat/completions",
+                json=payload,
+                headers=headers,
+            )
+        try:
+            data = upstream_response.json()
+        except ValueError:
+            return JSONResponse(
+                status_code=upstream_response.status_code,
+                content={"detail": "Invalid upstream response"},
+            )
+        try:
+            content = data["choices"][0]["message"]["content"]
+            if isinstance(content, str):
+                data["choices"][0]["message"]["content"] = firewall.restore(
+                    content, session_id
+                )
+        except (KeyError, IndexError, TypeError):
+            pass
+        return JSONResponse(status_code=upstream_response.status_code, content=data)
+    finally:
+        if not persistent_session:
+            firewall.clear_session(session_id)
