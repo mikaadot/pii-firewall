@@ -98,3 +98,29 @@ Tests use fake data only.
 ## License
 
 MIT
+
+## Web UI
+
+Start the server and open:
+
+```text
+http://127.0.0.1:8000
+```
+
+The single-page UI has two tabs: **Scrub (Andata)** to mask text and **Restore (Ritorno)** to restore placeholders and delete the RAM session.
+
+## OpenAI-compatible proxy
+
+Point an OpenAI-compatible client to this local server and set the upstream provider:
+
+```bash
+UPSTREAM_BASE_URL=https://api.openai.com uvicorn app.main:app
+```
+
+Then call:
+
+```text
+POST http://127.0.0.1:8000/v1/chat/completions
+```
+
+The proxy scrubs `system` and `user` messages before forwarding, restores `choices[0].message.content` in the JSON response, forwards `Authorization` without logging it, and deletes the temporary RAM vault after the request unless `X-Session-Id` is provided.
