@@ -180,3 +180,46 @@ def test_openai_proxy_scrubs_and_restores(monkeypatch):
     assert captured["headers"]["Authorization"] == "Bearer fake-upstream-key"
     restored = response.json()["choices"][0]["message"]["content"]
     assert restored == f"Rispondo a {FAKE_EMAIL}"
+
+
+def test_new_italian_patterns_and_categories():
+    fw = PrivacyFirewall()
+    original = (
+        "Abito in Via Roma 10, 98026 Nizza di Sicilia, nato il 01/01/1980, "
+        "carta 4111 1111 1111 1111, IP 192.168.1.10"
+    )
+    session_id, clean, count, categories = fw.scrub_detailed(
+        original, session_id="v3-patterns"
+    )
+    for value in ["Via Roma 10", "01/01/1980", "4111 1111 1111 1111", "192.168.1.10"]:
+        assert value not in clean
+    assert "[ADDRESS_1]" in clean
+    assert "[DATE_OF_BIRTH_1]" in clean
+    assert "[CREDIT_CARD_1]" in clean
+    assert "[IPV4_1]" in clean
+    assert count == 4
+    assert categories == {
+        "ADDRESS": 1,
+        "DATE_OF_BIRTH": 1,
+        "CREDIT_CARD": 1,
+        "IPV4": 1,
+    }
+    assert fw.restore(clean, session_id) == original
+
+
+def test_invalid_credit_card_is_not_masked_as_card():
+    fw = PrivacyFirewall()
+    _, clean, _ = fw.scrub("Numero 4111 1111 1111 1112", session_id="bad-card")
+    assert "[CREDIT_CARD_1]" not in clean
+
+
+def test_use_ner_fallback_without_spacy():
+    client = TestClient(app)
+    response = client.post(
+        "/scrub",
+        json={"text": f"Mario scrive a {FAKE_EMAIL}", "use_ner": True},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert FAKE_EMAIL not in data["clean_text"]
+    assert data["redacted_by_category"]["EMAIL"] == 1
