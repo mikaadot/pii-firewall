@@ -94,3 +94,26 @@ def test_health_and_custom_words_case_insensitive():
     )
     assert clean == "[CUSTOM_1] e [CUSTOM_1]"
     assert count == 2
+
+
+def test_session_expires(monkeypatch):
+    fw = PrivacyFirewall(session_ttl_seconds=1)
+    _, clean, _ = fw.scrub(FAKE_EMAIL, session_id="ttl")
+    assert fw.restore(clean, "ttl") == FAKE_EMAIL
+    fw._expires["ttl"] = 0
+    assert fw.restore(clean, "ttl") == clean
+
+
+def test_api_key_and_security_headers(monkeypatch):
+    monkeypatch.setenv("PII_FIREWALL_API_KEY", "test-key")
+    client = TestClient(app)
+    denied = client.post("/scrub", json={"text": FAKE_EMAIL})
+    assert denied.status_code == 401
+    allowed = client.post(
+        "/scrub",
+        json={"text": FAKE_EMAIL},
+        headers={"X-API-Key": "test-key"},
+    )
+    assert allowed.status_code == 200
+    assert allowed.headers["x-content-type-options"] == "nosniff"
+    assert allowed.headers["cache-control"] == "no-store"
