@@ -117,3 +117,66 @@ def test_api_key_and_security_headers(monkeypatch):
     assert allowed.status_code == 200
     assert allowed.headers["x-content-type-options"] == "nosniff"
     assert allowed.headers["cache-control"] == "no-store"
+
+
+def test_web_ui_home():
+    client = TestClient(app)
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Scrub (Andata)" in response.text
+    assert "Restore (Ritorno)" in response.text
+
+
+def test_openai_proxy_scrubs_and_restores(monkeypatch):
+    import app.main as main_module
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [
+                    {"message": {"content": "Rispondo a [EMAIL_1]"}}
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, json, headers):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return FakeResponse()
+
+    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.delenv("PII_FIREWALL_API_KEY", raising=False)
+    client = TestClient(app)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [
+                {"role": "system", "content": "Sei utile"},
+                {"role": "user", "content": f"Scrivi a {FAKE_EMAIL}"},
+            ],
+        },
+        headers={"Authorization": "Bearer fake-upstream-key"},
+    )
+    assert response.status_code == 200
+    sent = captured["json"]["messages"][1]["content"]
+    assert FAKE_EMAIL not in sent
+    assert "[EMAIL_1]" in sent
+    assert captured["headers"]["Authorization"] == "Bearer fake-upstream-key"
+    restored = response.json()["choices"][0]["message"]["content"]
+    assert restored == f"Rispondo a {FAKE_EMAIL}"
