@@ -1,0 +1,4 @@
+# Optional NER layer. The light core uses requirements.txt only.
+# After installing this file, download the Italian model once:
+#   python -m spacy download it_core_news_sm
+spacy>=3.7,<4.0
