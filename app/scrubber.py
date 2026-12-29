@@ -11,13 +11,14 @@ import time
 import uuid
 from collections import defaultdict
 
-from .patterns import PATTERNS
+from .ner import detect_entities
+from .patterns import PATTERNS, is_luhn_valid
 
 
 class PrivacyFirewall:
     """Replace sensitive values with deterministic session placeholders."""
 
-    def __init__(self, session_ttl_seconds: int = 900) -> None:
+    def __init__(self, session_ttl_seconds: int = 1800) -> None:
         self.session_ttl_seconds = session_ttl_seconds
         self._expires: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -45,15 +46,42 @@ class PrivacyFirewall:
         text: str,
         custom_words: list[str] | None = None,
         session_id: str | None = None,
+        use_ner: bool = False,
     ) -> tuple[str, str, int]:
         """Return (session_id, clean_text, redacted_count)."""
+        session_id, clean, count, _ = self.scrub_detailed(
+            text, custom_words=custom_words, session_id=session_id, use_ner=use_ner
+        )
+        return session_id, clean, count
+
+    def scrub_detailed(
+        self,
+        text: str,
+        custom_words: list[str] | None = None,
+        session_id: str | None = None,
+        use_ner: bool = False,
+    ) -> tuple[str, str, int, dict[str, int]]:
+        """Return session, clean text, total count and counts by category."""
         session_id = session_id or uuid.uuid4().hex
         self._purge_expired()
         self._expires[session_id] = time.monotonic() + self.session_ttl_seconds
         clean = text
         count = 0
+        categories: dict[str, int] = defaultdict(int)
         with self._lock:
-            # Custom words first, longest first, case-insensitive.
+            if use_ner:
+                # Replace from the end so original offsets stay valid.
+                for start, end, kind, value in sorted(
+                    detect_entities(clean), key=lambda item: item[0], reverse=True
+                ):
+                    if clean[start:end] != value:
+                        continue
+                    placeholder = self._placeholder(session_id, kind, value)
+                    clean = clean[:start] + placeholder + clean[end:]
+                    count += 1
+                    categories[kind] += 1
+
+            # Custom words, longest first, case-insensitive.
             words = sorted({w for w in (custom_words or []) if w}, key=len, reverse=True)
             for word in words:
                 pattern = re.compile(re.escape(word), re.IGNORECASE)
@@ -61,6 +89,7 @@ class PrivacyFirewall:
                 def repl_custom(match: re.Match[str]) -> str:
                     nonlocal count
                     count += 1
+                    categories["CUSTOM"] += 1
                     return self._placeholder(
                         session_id, "CUSTOM", match.group(0), key=word.casefold()
                     )
@@ -70,11 +99,14 @@ class PrivacyFirewall:
             for kind, pattern in PATTERNS:
                 def repl(match: re.Match[str], kind: str = kind) -> str:
                     nonlocal count
+                    if kind == "CREDIT_CARD" and not is_luhn_valid(match.group(0)):
+                        return match.group(0)
                     count += 1
+                    categories[kind] += 1
                     return self._placeholder(session_id, kind, match.group(0))
 
                 clean = pattern.sub(repl, clean)
-        return session_id, clean, count
+        return session_id, clean, count, dict(categories)
 
     def restore(self, text: str, session_id: str) -> str:
         """Restore placeholders for one session. Unknown placeholders stay."""
